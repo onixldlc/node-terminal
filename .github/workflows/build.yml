@@ -1,0 +1,350 @@
+name: Build and Release
+
+# Runs when VERSION changes on main, or by hand (Actions -> Build and Release ->
+# Run workflow). Produces:
+#   * static binaries for six Linux architectures, attached to release v<version>
+#   * ghcr.io/<owner>/node-terminal:<version> and :latest, Ubuntu 24.04, amd64 + arm64
+# Both are smoke tested (log in over wss, run a command in a real shell) before
+# anything is published. No secrets needed: everything uses GITHUB_TOKEN.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'VERSION'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (e.g. v0.2.0 or v0.2.0-r2). Empty = read the VERSION file.'
+        required: false
+        default: ''
+      publish:
+        description: 'Push the image, create the tag and the release. Uncheck to build and smoke test only.'
+        type: boolean
+        default: true
+
+env:
+  REGISTRY: ghcr.io
+  # Lowercase: GHCR rejects capitals.
+  IMAGE_NAME: node-terminal
+  CARGO_TERM_COLOR: always
+  # zig is the C compiler and linker for every target (ring has C parts), and
+  # links fully static musl binaries.
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+  ZIG_VERSION: 0.17.1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  determine-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      owner: ${{ steps.version.outputs.owner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+        run: |
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="$(tr -d '[:space:]' < VERSION)"
+          fi
+
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::VERSION is empty."
+            exit 1
+          fi
+
+          # VERSION carries the v and an optional rebuild revision (v0.1.0-r2).
+          [[ "${VERSION}" == v* ]] || VERSION="v${VERSION}"
+
+          # Git refs and docker tags allow a narrow character set.
+          VERSION="$(printf '%s' "${VERSION}" | tr -c 'A-Za-z0-9._-' '-')"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            PUBLISH="${INPUT_PUBLISH}"
+          else
+            # The only other trigger is a push that changed VERSION.
+            PUBLISH=true
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "publish=${PUBLISH}"
+            # Image names must be lowercase.
+            echo "owner=${GITHUB_REPOSITORY_OWNER,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION} publish=${PUBLISH}"
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --locked --workspace
+
+  build:
+    name: Build ${{ matrix.target.label }}
+    runs-on: ubuntu-latest
+    needs: [determine-version, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { label: "linux-amd64",   rust: "x86_64-unknown-linux-musl" }
+          - { label: "linux-arm64",   rust: "aarch64-unknown-linux-musl" }
+          - { label: "linux-armv7",   rust: "armv7-unknown-linux-musleabihf" }
+          - { label: "linux-armv6",   rust: "arm-unknown-linux-musleabihf" }
+          - { label: "linux-386",     rust: "i686-unknown-linux-musl" }
+          - { label: "linux-riscv64", rust: "riscv64gc-unknown-linux-musl" }
+    env:
+      OUT: node-terminal-${{ matrix.target.label }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The binary reports what VERSION says, so a version override lands in it too.
+      - name: Stamp the version
+        env:
+          VERSION: ${{ needs.determine-version.outputs.version }}
+        run: printf '%s\n' "${VERSION}" > VERSION
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target.rust }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target.rust }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install cargo-zigbuild
+        run: pip install "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIG_VERSION}"
+
+      - name: Build
+        run: |
+          cargo zigbuild --release --locked -p node-terminal --target ${{ matrix.target.rust }}
+          mkdir -p dist
+          cp "target/${{ matrix.target.rust }}/release/node-terminal" "dist/${OUT}"
+          chmod 755 "dist/${OUT}"
+
+      - name: Smoke test the binary
+        # Only the native target runs here; the rest are proven by compiling.
+        if: matrix.target.label == 'linux-amd64'
+        env:
+          VERSION: ${{ needs.determine-version.outputs.version }}
+        run: bash scripts/smoke.sh binary "dist/${OUT}" "${VERSION}"
+
+      - name: Checksum
+        run: |
+          cd dist
+          sha256sum "${OUT}" > "${OUT}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.OUT }}
+          path: |
+            dist/${{ env.OUT }}
+            dist/${{ env.OUT }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: Build image
+    runs-on: ubuntu-latest
+    needs: [determine-version, build]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ needs.determine-version.outputs.owner }}/node-terminal
+      VERSION: ${{ needs.determine-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: node-terminal-linux-*
+          path: artifacts
+          merge-multiple: true
+
+      # Takes the place of the Dockerfile's "binaries" stage, so the image is
+      # made from the binaries tested above instead of compiling again.
+      - name: Lay out the binaries
+        run: |
+          install -D -m 755 artifacts/node-terminal-linux-amd64 binaries/amd64/node-terminal
+          install -D -m 755 artifacts/node-terminal-linux-arm64 binaries/arm64/node-terminal
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Loaded locally first, so the smoke test runs before anything is pushed.
+      - name: Build amd64 locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: node-terminal
+          build-contexts: binaries=binaries
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:ci
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,mode=min,scope=image
+
+      - name: Smoke test the image
+        run: bash scripts/smoke.sh image "${IMAGE_NAME}:ci" "${VERSION}"
+
+      - name: Log in to GitHub Container Registry
+        if: needs.determine-version.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # arm64 joins here (apt-get under QEMU); amd64 comes from the cache.
+      - name: Build and push
+        if: needs.determine-version.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: node-terminal
+          build-contexts: binaries=binaries
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.title=node-terminal
+            org.opencontainers.image.description=Serves terminal sessions to web-terminal (Ubuntu 24.04)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,mode=min,scope=image
+
+      - name: Summary
+        env:
+          PUBLISH: ${{ needs.determine-version.outputs.publish }}
+        run: |
+          {
+            echo "**Version:** \`${VERSION}\`"
+            echo "**Published:** ${PUBLISH}"
+            echo "**Image:** \`${IMAGE}:${VERSION}\`, \`${IMAGE}:latest\` (linux/amd64, linux/arm64)"
+            echo "**Run:** \`docker run -d -p 127.0.0.1:7022:7022 -v node-terminal:/home/terminal/.config/node-terminal ${IMAGE}:${VERSION}\` (token in the logs)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Tag and release
+    runs-on: ubuntu-latest
+    needs: [determine-version, build, image]
+    if: needs.determine-version.outputs.publish == 'true'
+    permissions:
+      # The top-level grant is read-only; only this job writes refs.
+      contents: write
+    env:
+      IMAGE: ghcr.io/${{ needs.determine-version.outputs.owner }}/node-terminal
+      VERSION: ${{ needs.determine-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Only the binaries: docker/build-push-action also uploads *.dockerbuild
+      # build records as artifacts, which must not end up in the release.
+      - name: Download the binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: node-terminal-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        working-directory: dist
+        run: |
+          cp ../packaging/node-terminal.service .
+          sha256sum node-terminal.service > node-terminal.service.sha256
+          cat -- *.sha256 > SHA256SUMS
+          rm -f -- *.sha256
+          ls -lah
+          cat SHA256SUMS
+
+      # Creates the tag at this commit if it does not exist yet.
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/node-terminal-linux-amd64
+            dist/node-terminal-linux-arm64
+            dist/node-terminal-linux-armv7
+            dist/node-terminal-linux-armv6
+            dist/node-terminal-linux-386
+            dist/node-terminal-linux-riscv64
+            dist/node-terminal.service
+            dist/SHA256SUMS
+          body: |
+            node-terminal serves real terminal sessions (a PTY and a login shell per
+            tab) to web-terminal over an encrypted WebSocket. Static Linux binaries,
+            no dependencies:
+
+            | file | for |
+            |---|---|
+            | `node-terminal-linux-amd64` | x86_64 PCs and servers |
+            | `node-terminal-linux-arm64` | 64-bit ARM (Raspberry Pi 3/4/5 on a 64-bit OS, Graviton, Ampere) |
+            | `node-terminal-linux-armv7` | 32-bit Raspberry Pi OS and other ARMv7 boards |
+            | `node-terminal-linux-armv6` | Raspberry Pi Zero / Pi 1 |
+            | `node-terminal-linux-386` | 32-bit x86 |
+            | `node-terminal-linux-riscv64` | 64-bit RISC-V |
+
+            ```sh
+            curl -Lo node-terminal https://github.com/${{ github.repository }}/releases/download/${{ env.VERSION }}/node-terminal-linux-amd64
+            chmod +x node-terminal
+            ./node-terminal --listen 0.0.0.0:7022    # prints the token and the TLS fingerprint
+            ```
+
+            `node-terminal.service` is a systemd user unit for running it as a service.
+
+            Or the image (Ubuntu 24.04, amd64 and arm64), published on this machine only:
+
+            ```sh
+            docker run -d --name node-terminal -p 127.0.0.1:7022:7022 \
+              -v node-terminal:/home/terminal/.config/node-terminal \
+              ${{ env.IMAGE }}:${{ env.VERSION }}
+            docker logs node-terminal    # token and fingerprint
+            ```
+
+      - name: Summary
+        run: |
+          {
+            echo "**Tag:** \`${VERSION}\`"
+            echo "**Assets:** six binaries, node-terminal.service and SHA256SUMS"
+            echo "**Image:** \`${IMAGE}:${VERSION}\`, \`:latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

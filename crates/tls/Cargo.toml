@@ -1,0 +1,9 @@
+[package]
+name = "terminal-tls"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17"
+libc = "0.2"

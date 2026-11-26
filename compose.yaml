@@ -1,0 +1,27 @@
+# node-terminal in a container, reachable from this machine only.
+#
+#   docker compose up -d --build       (or: podman compose up -d --build)
+#   docker compose logs                the token and the certificate fingerprint
+#
+# Then add it in web-terminal as 127.0.0.1:7022 with that token.
+#
+# To reach it from other machines, change the 127.0.0.1 below and add the address
+# people use with --tls-name. To use the released image instead of building,
+# replace the image: line with ghcr.io/<owner>/node-terminal and drop --build.
+
+services:
+  node-terminal:
+    build: .
+    image: node-terminal
+    # Shells run inside this container (good as an ssh jump box).
+    command: ["--name", "container"]
+    ports:
+      - "127.0.0.1:7022:7022"
+    volumes:
+      - node-terminal-config:/home/terminal/.config/node-terminal
+      # A key for ssh targets (must be readable by uid 1000 in the container):
+      # - ./ssh/id_ed25519:/home/terminal/.ssh/id_ed25519:ro
+    restart: unless-stopped
+
+volumes:
+  node-terminal-config:

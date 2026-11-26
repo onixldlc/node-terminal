@@ -1,0 +1,11 @@
+# systemd user unit: ~/.config/systemd/user/node-terminal.service
+[Unit]
+Description=node-terminal
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/node-terminal --listen 0.0.0.0:7022
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

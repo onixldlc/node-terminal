@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/node", "crates/proto", "crates/tls"]
+
+[workspace.package]
+# Not the release version: that is VERSION, which the program reports.
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+lto = "thin"
+strip = true
