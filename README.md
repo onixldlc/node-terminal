@@ -33,6 +33,10 @@ anywhere; `ssh`, `vim`, `top` and everything else run here.
   docker logs node-terminal     # token and certificate fingerprint
   ```
 
+  With podman, add `--sysctl net.ipv4.ping_group_range="0 2147483647"` so `ping`
+  works in the shells (podman gives containers no raw sockets; `compose.yaml`
+  sets it already).
+
 * **Build it**: `docker build -t node-terminal .` (the image), or
   `docker build --target artifacts --output out .` (the static binary and a zip),
   or with Rust installed `./build.sh [--static] [--zip]`.
@@ -81,6 +85,32 @@ A server entry in web-terminal can carry an `ssh` command line, for example
 runs `ssh` with exactly those arguments (no shell parses them), so `-L` ports open
 on the node, `-R` forwards point back at it, and `-o`, `-J`, `-i` work as usual.
 
+### VPNs and other networks
+
+The shells see the network the node sees. A node running as a plain binary on a
+machine connected to OpenVPN (or WireGuard, Tailscale...) reaches the VPN like any
+terminal there: `ping 10.8.0.1`, or an entry with the SSH field `me@10.8.0.12`.
+In a container, traffic leaves through the host's routes, so VPN addresses usually
+work too; VPN DNS names may not resolve (use addresses, or `--dns`). To share the
+host's network exactly, run it with `--network host` and pass
+`--listen 127.0.0.1:7022` (or a LAN address) after the image name, or it listens
+on every interface, the VPN's included. For a VPN on another machine, use that
+machine as a jump host in the SSH field (`-J me@vpnbox me@10.8.0.12`), or run a
+node there too.
+
+### Shell history
+
+web-terminal keeps one shell history for all its tabs and nodes, in the browser,
+and sends it when it opens a shell tab. If the shell is bash, the node hands it
+over as bash's history (so ↑ and Ctrl+R find it) and sends each command bash
+records back to the browser, which passes it on to its other tabs. For that,
+bash starts with a small startup file (in a private directory under `/tmp`,
+removed when the tab closes) that reads what a login shell reads
+(`/etc/profile`, then `~/.bash_profile`, `~/.bash_login` or `~/.profile`) and
+then points the history there. Commands run in web-terminal therefore don't go
+to `~/.bash_history`, and the shell isn't strictly a login shell (`exit` ends it,
+`logout` doesn't). Other shells, and `ssh` tabs, run as before.
+
 ### Uploads
 
 Files dropped on a terminal go where that terminal is working: the shell's
@@ -112,7 +142,8 @@ logged with the peer address.
 Change `VERSION` (e.g. `v0.2.0`, or `v0.2.0-r2` to rebuild) and push to `main`.
 `.github/workflows/build.yml` then tests, cross-compiles the six binaries with
 `cargo zigbuild`, smoke tests the binary and the image (logs in over wss, runs a
-command in a real shell, checks a wrong token is refused), and publishes the
+command in a real shell, checks a wrong token is refused, and that ping works in
+the image), and publishes the
 release `v0.2.0` and `ghcr.io/<owner>/node-terminal:v0.2.0` + `:latest`. The
 binaries report the version from `VERSION`; nothing else needs editing, and no
 secrets are needed. **Run workflow** in the Actions tab does the same by hand,

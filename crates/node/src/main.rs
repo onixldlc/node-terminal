@@ -19,11 +19,13 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use proto::{ClientMsg, NodeMsg, DEFAULT_PORT, PROTOCOL_VERSION, WS_PATH};
+use proto::{ClientMsg, NodeMsg, DEFAULT_PORT, MAX_MESSAGE, PROTOCOL_VERSION, WS_PATH};
 
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(25);
+/// How often a shell's history file is checked for new commands.
+const HISTORY_CHECK_EVERY: Duration = Duration::from_millis(400);
 
 struct Config {
     listen: SocketAddr,
@@ -92,12 +94,14 @@ pub fn version() -> &'static str {
     include_str!("../../../VERSION").trim()
 }
 
+mod history;
 mod live;
 mod session;
 mod upload;
 mod zmodem;
 
 use live::Live;
+use history::ShellHistory;
 use session::{Program, Session};
 
 const USAGE: &str = "\
@@ -510,7 +514,7 @@ async fn ws_upgrade(
             return (StatusCode::FORBIDDEN, "origin not allowed\n").into_response();
         }
     }
-    ws.max_message_size(1 << 20)
+    ws.max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| handle_socket(socket, st, peer))
 }
 
@@ -526,6 +530,13 @@ async fn close(tx: &mut Tx, code: u16, reason: &str) {
     let _ = tx
         .send(Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::from(reason.to_string()) })))
         .await;
+}
+
+/// Sends the commands the shell has added to its history, if any. False if
+/// the frontend is gone.
+async fn send_history(tx: &mut Tx, history: Option<&mut ShellHistory>) -> bool {
+    let lines = history.map(ShellHistory::take_new).unwrap_or_default();
+    lines.is_empty() || send(tx, &NodeMsg::History { lines }).await.is_ok()
 }
 
 fn parse(text: &str) -> Option<ClientMsg> {
@@ -567,10 +578,26 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
 
     // 2. Wait for the frontend to ask for a terminal. Status probes just
     //    disconnect here.
-    let (cols, rows, ssh) = loop {
+    // The shell history arrives in pieces: History messages, then Open.
+    let mut earlier: Vec<String> = Vec::new();
+    let mut earlier_bytes = 0;
+    let (cols, rows, ssh, history) = loop {
         match rx.next().await {
             Some(Ok(Message::Text(t))) => match parse(&t) {
-                Some(ClientMsg::Open { cols, rows, ssh }) => break (cols, rows, ssh),
+                Some(ClientMsg::History { lines }) => {
+                    earlier_bytes += t.len();
+                    if earlier_bytes <= history::MAX_BYTES {
+                        earlier.extend(lines);
+                    }
+                }
+                Some(ClientMsg::Open { cols, rows, ssh, history }) => {
+                    let history = history.map(|last| {
+                        let mut all = std::mem::take(&mut earlier);
+                        all.extend(last);
+                        all
+                    });
+                    break (cols, rows, ssh, history);
+                }
                 Some(ClientMsg::Upload { session, name, size }) => {
                     drop(_client); // an upload is not another frontend
                     upload::serve(tx, rx, st, peer, session, name, size).await;
@@ -598,9 +625,23 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
             return;
         }
     }
-    let program = match &ssh {
-        Some(args) => Program::Ssh(args),
-        None => Program::Shell(st.shell.as_deref()),
+    // A shell tab whose frontend keeps the history: bash gets it (history.rs).
+    let shell = st.shell.clone().unwrap_or_else(session::default_shell);
+    let mut history = match (&ssh, history) {
+        (None, Some(lines)) if history::is_bash(&shell) => match ShellHistory::create(&lines) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log!("{peer}: session #{id} goes without the frontend's history: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let rcfile = history.as_ref().map(ShellHistory::rcfile);
+    let program = match (&ssh, &rcfile) {
+        (Some(args), _) => Program::Ssh(args),
+        (None, Some(rc)) => Program::BashRc(&shell, rc),
+        (None, None) => Program::Shell(st.shell.as_deref()),
     };
     let mut sess = match Session::spawn(program, cols, rows) {
         Ok(s) => s,
@@ -613,8 +654,9 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
     };
     let _session = Gauge::hold(&st.sessions);
     log!(
-        "{peer}: session #{id} started ({}, pid {}, {cols}x{rows}); {} session(s) from {} client(s)",
+        "{peer}: session #{id} started ({}{}, pid {}, {cols}x{rows}); {} session(s) from {} client(s)",
         sess.shell,
+        if history.is_some() { " with the frontend's history" } else { "" },
         sess.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
         st.sessions.load(Ordering::SeqCst),
         st.clients.load(Ordering::SeqCst),
@@ -629,6 +671,7 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
     // 4. Pump bytes both ways until the shell exits or the browser leaves.
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
+    let mut history_check = tokio::time::interval(HISTORY_CHECK_EVERY);
     let status = loop {
         tokio::select! {
             // Text an upload wants shown goes before newer output.
@@ -682,6 +725,13 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
                             let _ = tap.keys.try_send(vec![3]);
                         }
                     }
+                    Some(ClientMsg::History { lines }) => {
+                        if let Some(h) = history.as_mut() {
+                            if let Err(e) = h.append(&lines) {
+                                log!("{peer}: session #{id}: can't add to its history: {e}");
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
@@ -691,6 +741,11 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
                 }
                 Some(Ok(_)) => {} // ping/pong
             },
+            _ = history_check.tick(), if history.is_some() => {
+                if !send_history(&mut tx, history.as_mut()).await {
+                    break None;
+                }
+            }
             _ = ping.tick() => {
                 if tx.send(Message::Ping(Default::default())).await.is_err() {
                     log!("{peer}: session #{id} lost the frontend; hanging up");
@@ -704,6 +759,8 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, peer: SocketAddr) {
     match status {
         Some(status) => {
             sess.finished();
+            // The commands run last, `exit` among them.
+            send_history(&mut tx, history.as_mut()).await;
             log!("{peer}: session #{id} exited with code {}", status.exit_code());
             let _ = send(
                 &mut tx,

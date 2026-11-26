@@ -29,6 +29,8 @@ pub struct Session {
 pub enum Program<'a> {
     /// The given shell, or the user's login shell.
     Shell(Option<&'a str>),
+    /// bash with this startup file instead of a login shell's (history.rs).
+    BashRc(&'a str, &'a std::path::Path),
     /// `ssh` with these arguments, executed directly (no shell parses them).
     Ssh(&'a [String]),
 }
@@ -40,6 +42,11 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
         pixel_width: 0,
         pixel_height: 0,
     }
+}
+
+/// The user's login shell ($SHELL, or the passwd entry).
+pub fn default_shell() -> String {
+    CommandBuilder::new_default_prog().get_shell()
 }
 
 impl Session {
@@ -57,6 +64,13 @@ impl Session {
                 let cmd = CommandBuilder::new_default_prog();
                 let name = cmd.get_shell();
                 (cmd, name)
+            }
+            Program::BashRc(bash, rcfile) => {
+                let mut cmd = CommandBuilder::new(bash);
+                cmd.arg("--rcfile");
+                cmd.arg(rcfile);
+                cmd.arg("-i");
+                (cmd, bash.to_string())
             }
             Program::Ssh(args) => {
                 let mut cmd = CommandBuilder::new("ssh");

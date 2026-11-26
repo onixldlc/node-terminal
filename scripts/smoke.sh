@@ -34,6 +34,10 @@ case $mode in
     docker run --rm --entrypoint bash "$subject" -c \
       'command -v ssh rz sz >/dev/null && test "$(id -u)" = 1000 && test -w ~/.config/node-terminal'
     echo "ok: ssh and lrzsz present, runs as uid 1000, config directory writable"
+    # ping as the user, with the sysctl compose.yaml sets (podman has no NET_RAW).
+    docker run --rm --sysctl "net.ipv4.ping_group_range=0 2147483647" --entrypoint ping "$subject" \
+      -c 1 -W 2 127.0.0.1 >/dev/null
+    echo "ok: ping works"
     docker rm -f "$container" >/dev/null 2>&1 || true
     docker run -d --name "$container" -p "127.0.0.1:$port:7022" \
       -e NODE_TERMINAL_TOKEN="$token" "$subject" >/dev/null

@@ -48,10 +48,16 @@ COPY --from=build /out/bin/ /${TARGETARCH}/
 FROM docker.io/library/ubuntu:24.04 AS node-terminal
 ARG TARGETARCH
 # Ubuntu's image comes with a user "ubuntu" at uid 1000; ours takes its place.
+# ping comes with cap_net_raw "effective": where the container lacks NET_RAW
+# (podman's default) the kernel then won't start it at all ("ping: Operation
+# not permitted"). Made "permitted" only, it always starts, and uses an
+# unprivileged ICMP socket where net.ipv4.ping_group_range allows it (see
+# compose.yaml), or a raw socket where NET_RAW is there (Docker's default).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       openssh-client lrzsz ca-certificates less vim-tiny procps iputils-ping \
  && rm -rf /var/lib/apt/lists/* \
+ && setcap cap_net_raw+p /usr/bin/ping \
  && (userdel -r ubuntu 2>/dev/null || true) \
  && useradd -m -u 1000 -s /bin/bash terminal \
  && mkdir -p /home/terminal/.config/node-terminal /home/terminal/.ssh \

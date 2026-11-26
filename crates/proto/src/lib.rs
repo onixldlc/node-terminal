@@ -19,6 +19,13 @@
 //!    | <--------------- Exit {code} -- |   shell exited
 //! ```
 //!
+//! Shell history: the frontend keeps one list of commands for all its tabs
+//! and nodes. It sends it in pieces, as `History` messages right before
+//! `Open` and the last piece in `Open` (a node takes messages of up to 1 MiB);
+//! a bash session uses it as its history. The commands it runs come back as
+//! `History` from the node, and the frontend passes those to its other tabs
+//! as `History` to their nodes.
+//!
 //! File uploads use a connection of their own, so a big file never holds up
 //! the terminal:
 //!
@@ -43,6 +50,9 @@ pub const DEFAULT_PORT: u16 = 7022;
 /// Path of the WebSocket endpoint on a node.
 pub const WS_PATH: &str = "/ws";
 
+/// Largest message a node accepts.
+pub const MAX_MESSAGE: usize = 1 << 20;
+
 /// Messages sent by the frontend to a node.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -56,6 +66,12 @@ pub enum ClientMsg {
         rows: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<Vec<String>>,
+        /// The frontend's shell history, oldest first: the last piece, after
+        /// those in the `History` messages just before. A bash session uses
+        /// it as its history and reports the commands it runs
+        /// ([`NodeMsg::History`]); other programs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history: Option<Vec<String>>,
     },
     /// The terminal viewport changed size.
     Resize { cols: u16, rows: u16 },
@@ -67,6 +83,9 @@ pub enum ClientMsg {
     /// session. (Closing the upload's own socket works too, but it only
     /// takes effect once the data already queued in it has drained.)
     CancelUpload,
+    /// Before `Open`: a piece of the shell history (see `Open`). After it:
+    /// commands run in the frontend's other tabs, for this session's history.
+    History { lines: Vec<String> },
 }
 
 /// Messages sent by a node to the frontend.
@@ -101,6 +120,8 @@ pub enum NodeMsg {
     /// All bytes arrived. `dest` is the file's final name (for local uploads
     /// the full path; it may differ from the requested name if that existed).
     UploadDone { dest: String },
+    /// Commands the shell added to its history since the last `History`.
+    History { lines: Vec<String> },
 }
 
 #[cfg(test)]
@@ -109,7 +130,7 @@ mod tests {
 
     #[test]
     fn json_shape_is_stable() {
-        let m = ClientMsg::Open { cols: 80, rows: 24, ssh: None };
+        let m = ClientMsg::Open { cols: 80, rows: 24, ssh: None, history: None };
         assert_eq!(
             serde_json::to_string(&m).unwrap(),
             r#"{"type":"open","cols":80,"rows":24}"#
@@ -119,7 +140,14 @@ mod tests {
         assert_eq!(n, NodeMsg::Exit { code: 0, signal: None });
         let o: ClientMsg =
             serde_json::from_str(r#"{"type":"open","cols":1,"rows":2,"ssh":["-p","2","h"]}"#).unwrap();
-        assert_eq!(o, ClientMsg::Open { cols: 1, rows: 2, ssh: Some(vec!["-p".into(), "2".into(), "h".into()]) });
+        assert_eq!(
+            o,
+            ClientMsg::Open { cols: 1, rows: 2, ssh: Some(vec!["-p".into(), "2".into(), "h".into()]), history: None }
+        );
+        let o: ClientMsg = serde_json::from_str(r#"{"type":"open","cols":1,"rows":2,"history":["ls"]}"#).unwrap();
+        assert_eq!(o, ClientMsg::Open { cols: 1, rows: 2, ssh: None, history: Some(vec!["ls".into()]) });
+        let h = NodeMsg::History { lines: vec!["make".into()] };
+        assert_eq!(serde_json::to_string(&h).unwrap(), r#"{"type":"history","lines":["make"]}"#);
         let u = ClientMsg::Upload { session: 3, name: "a b.txt".into(), size: 5 };
         assert_eq!(
             serde_json::to_string(&u).unwrap(),
