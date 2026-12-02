@@ -55,7 +55,7 @@ ARG TARGETARCH
 # compose.yaml), or a raw socket where NET_RAW is there (Docker's default).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      openssh-client lrzsz ca-certificates less vim-tiny procps iputils-ping \
+      openssh-client lrzsz ca-certificates less vim-tiny procps iputils-ping rsync\
  && rm -rf /var/lib/apt/lists/* \
  && setcap cap_net_raw+p /usr/bin/ping \
  && (userdel -r ubuntu 2>/dev/null || true) \
